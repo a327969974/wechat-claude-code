@@ -13,7 +13,7 @@ import { createSender } from './wechat/send.js';
 import { downloadImage, extractText, extractFirstImageUrl, extractFirstFileItem, downloadFile } from './wechat/media.js';
 import { createSessionStore, type Session } from './session.js';
 import { routeCommand, type CommandContext, type CommandResult } from './commands/router.js';
-import { claudeQuery, type QueryOptions } from './claude/provider.js';
+import { claudeQuery, readProjectModel, type QueryOptions } from './claude/provider.js';
 import { loadConfig, saveConfig } from './config.js';
 import { logger } from './logger.js';
 import { DATA_DIR } from './constants.js';
@@ -22,7 +22,6 @@ import { containsConfirmationCode, scanForDangerousPatterns } from './security/s
 import { createPending, tryConfirm, hasPending, clearPending } from './security/pending.js';
 import { isPinSet, isUnlocked, verifyPin, getCooldownRemaining } from './security/pin.js';
 import { supportsMultimodal, getUnsupportedMessage } from './claude/model-capabilities.js';
-import { detectClaudeModel } from './claude/model-detector.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -561,7 +560,7 @@ async function sendToClaude(
     let imageSkipped = false;
     if (imageItem) {
       const cwd = (session.workingDirectory || config.workingDirectory).replace(/^~/, homedir());
-      const effectiveModel = session.model || config.model || detectClaudeModel(cwd);
+      const effectiveModel = session.model || readProjectModel(cwd);
       if (!supportsMultimodal(effectiveModel, config)) {
         // Model doesn't support multimodal — skip image download
         imageSkipped = true;

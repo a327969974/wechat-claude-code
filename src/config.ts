@@ -51,7 +51,6 @@ export function saveConfig(config: Config): void {
   const data: Record<string, any> = {
     workingDirectory: config.workingDirectory,
   };
-  if (config.model) data.model = config.model;
   if (config.systemPrompt) data.systemPrompt = config.systemPrompt;
   if (config.modelCapabilities) data.modelCapabilities = config.modelCapabilities;
   writeFileSync(CONFIG_PATH, JSON.stringify(data, null, 2) + "\n", "utf-8");

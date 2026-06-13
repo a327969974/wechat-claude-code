@@ -83,7 +83,7 @@ function readClaudeSettingsEnv(cwd: string): Record<string, string> {
 }
 
 /** Read the `model` field from project's .claude/settings.json, if any. */
-function readProjectModel(cwd: string): string | undefined {
+export function readProjectModel(cwd: string): string | undefined {
   try {
     const settingsPath = join(cwd, '.claude', 'settings.json');
     const raw = readFileSync(settingsPath, 'utf-8');

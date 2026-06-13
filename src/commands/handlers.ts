@@ -1,7 +1,7 @@
 import type { CommandContext, CommandResult } from './router.js';
 import { scanAllSkills, formatSkillList, findSkill, type SkillInfo } from '../claude/skill-scanner.js';
 import { supportsMultimodal } from '../claude/model-capabilities.js';
-import { detectClaudeModel } from '../claude/model-detector.js';
+import { readProjectModel } from '../claude/provider.js';
 import { loadConfig, saveConfig } from '../config.js';
 import { DEFAULT_WORKING_DIR } from '../constants.js';
 import { readFileSync, existsSync, statSync } from 'node:fs';
@@ -92,14 +92,14 @@ export function handleModel(ctx: CommandContext, args: string): CommandResult {
 export function handleStatus(ctx: CommandContext): CommandResult {
   const s = ctx.session;
   const config = loadConfig();
-  const detectedModel = detectClaudeModel(s.workingDirectory);
-  const effectiveModel = s.model || config.model || detectedModel;
+  const projectModel = readProjectModel(s.workingDirectory);
+  const effectiveModel = s.model || projectModel;
   const lines = [
     '📊 会话状态',
     '',
     `工作目录: ${s.workingDirectory}`,
-    `模型: ${s.model ?? config.model ?? detectedModel ?? '未知'}`,
-    effectiveModel ? `实际模型: ${effectiveModel}` : '',
+    `模型: ${effectiveModel ?? '默认 (Sonnet 4.6)'}`,
+    projectModel ? `来源: settings.json` : `来源: 默认`,
     `多模态支持: ${supportsMultimodal(effectiveModel, config) ? '✅ 是' : '❌ 否'}`,
     `会话ID: ${s.sdkSessionId ?? '无'}`,
     `状态: ${s.state}`,
