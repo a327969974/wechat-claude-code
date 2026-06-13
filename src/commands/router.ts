@@ -2,6 +2,7 @@ import type { Session } from '../session.js';
 import { findSkill } from '../claude/skill-scanner.js';
 import { logger } from '../logger.js';
 import { handleHelp, handleClear, handleCwd, handleModel, handleStatus, handleSkills, handleHistory, handleReset, handleCompact, handleUndo, handleVersion, handlePrompt, handleSend, handleUnknown } from './handlers.js';
+import { handleSetPass, handleDelPass, handleUnlock, handleSecurityStatus } from './security-commands.js';
 
 export interface CommandContext {
   accountId: string;
@@ -71,6 +72,14 @@ export function routeCommand(ctx: CommandContext): CommandResult {
     case 'version':
     case 'v':
       return handleVersion();
+    case 'setpass':
+      return handleSetPass(args);
+    case 'delpass':
+      return handleDelPass();
+    case 'unlock':
+      return handleUnlock();
+    case 'security':
+      return handleSecurityStatus();
     default:
       return handleUnknown(cmd, args);
   }

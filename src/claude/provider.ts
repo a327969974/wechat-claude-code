@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { writeFileSync, unlinkSync, mkdirSync } from 'node:fs';
+import { writeFileSync, unlinkSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { logger } from '../logger.js';
 
@@ -58,6 +58,101 @@ function cleanupTempFiles(paths: string[]): void {
   }
 }
 
+/**
+ * Read .claude/settings.json from the working directory and extract env vars.
+ * Claude Code CLI as a subprocess does NOT auto-read this file's env section,
+ * so we must merge it into spawn() env manually.
+ */
+function readClaudeSettingsEnv(cwd: string): Record<string, string> {
+  try {
+    const settingsPath = join(cwd, '.claude', 'settings.json');
+    const raw = readFileSync(settingsPath, 'utf-8');
+    const settings = JSON.parse(raw);
+    const envVars: Record<string, string> = {};
+    if (settings.env && typeof settings.env === 'object') {
+      for (const [key, value] of Object.entries(settings.env)) {
+        if (typeof value === 'string') {
+          envVars[key] = value;
+        }
+      }
+    }
+    return envVars;
+  } catch {
+    return {};
+  }
+}
+
+/** Read the `model` field from project's .claude/settings.json, if any. */
+function readProjectModel(cwd: string): string | undefined {
+  try {
+    const settingsPath = join(cwd, '.claude', 'settings.json');
+    const raw = readFileSync(settingsPath, 'utf-8');
+    const settings = JSON.parse(raw);
+    return typeof settings.model === 'string' ? settings.model : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Create an isolated Claude config directory to prevent global settings.json
+ * from overriding project-specific env vars (API key, base URL, model).
+ *
+ * The global ~/.claude/settings.json has an `env` section that Claude CLI
+ * reads on startup and uses to set environment variables. These override
+ * anything we pass via spawn(). By setting CLAUDE_CONFIG_DIR to a temp
+ * directory with only the project's settings, we isolate the CLI process.
+ *
+ * Returns the temp dir path (for CLAUDE_CONFIG_DIR) and a cleanup function.
+ */
+function createIsolatedConfig(cwd: string): { configDir: string; cleanup: () => void } {
+  const configDir = join(tmpdir(), `wcc-claude-config-${Date.now()}`);
+  mkdirSync(configDir, { recursive: true });
+
+  // Read project settings
+  const projectSettingsPath = join(cwd, '.claude', 'settings.json');
+  let projectSettings: Record<string, unknown> = {};
+  try {
+    projectSettings = JSON.parse(readFileSync(projectSettingsPath, 'utf-8'));
+  } catch {
+    // No project settings, that's fine
+  }
+
+  // Write minimal settings to isolated dir (env only, no global overrides)
+  const isolatedSettings: Record<string, unknown> = {};
+  if (projectSettings.env) {
+    isolatedSettings.env = projectSettings.env;
+  }
+  if (projectSettings.model) {
+    isolatedSettings.model = projectSettings.model;
+  }
+
+  mkdirSync(join(configDir, '.claude'), { recursive: true });
+  writeFileSync(
+    join(configDir, '.claude', 'settings.json'),
+    JSON.stringify(isolatedSettings, null, 2),
+    'utf-8',
+  );
+
+  // Symlink the sessions directory so sessions persist
+  const globalSessionsDir = join(homedir(), '.claude', 'sessions');
+  const localSessionsDir = join(configDir, '.claude', 'sessions');
+  try {
+    const { symlinkSync, statSync } = require('node:fs');
+    statSync(globalSessionsDir); // check if exists
+    symlinkSync(globalSessionsDir, localSessionsDir, 'dir');
+  } catch {
+    // If symlink fails, just create the dir (sessions won't persist across configs)
+    mkdirSync(localSessionsDir, { recursive: true });
+  }
+
+  const cleanup = () => {
+    try { rmSync(configDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  };
+
+  return { configDir, cleanup };
+}
+
 // ---------------------------------------------------------------------------
 // Core function
 // ---------------------------------------------------------------------------
@@ -92,7 +187,10 @@ export async function claudeQuery(options: QueryOptions): Promise<QueryResult> {
   ];
 
   if (resume) args.push('--resume', resume);
-  if (model) args.push('--model', model);
+  // model from QueryOptions (session.model) takes priority,
+  // then project settings.json model field
+  const effectiveModel = model || readProjectModel(cwd);
+  if (effectiveModel) args.push('--model', effectiveModel);
   if (systemPrompt) args.push('--append-system-prompt', systemPrompt);
 
   // Handle images: save to temp files and append paths to prompt
@@ -121,11 +219,44 @@ export async function claudeQuery(options: QueryOptions): Promise<QueryResult> {
     };
 
     try {
+      const settingsEnv = readClaudeSettingsEnv(cwd);
+      const projectModel = readProjectModel(cwd);
+      const hasProjectSettings = Object.keys(settingsEnv).length > 0;
+
+      // Only create isolated config when project has its own settings,
+      // to prevent global ~/.claude/settings.json from overriding them.
+      // When no project settings exist, let the global config be used as-is.
+      let configDir: string | undefined;
+      let cleanupConfig: (() => void) | undefined;
+      if (hasProjectSettings) {
+        const isolated = createIsolatedConfig(cwd);
+        configDir = isolated.configDir;
+        cleanupConfig = isolated.cleanup;
+      }
+
+      logger.debug('Claude env', {
+        cwd,
+        hasProjectSettings,
+        hasApiKey: !!settingsEnv.ANTHROPIC_API_KEY,
+        hasBaseUrl: !!settingsEnv.ANTHROPIC_BASE_URL,
+      });
+
+      const spawnEnv = { ...process.env, ...settingsEnv } as Record<string, string>;
+      if (configDir) {
+        spawnEnv.CLAUDE_CONFIG_DIR = configDir;
+      }
+
       child = spawn('claude', args, {
         cwd,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...process.env },
+        env: spawnEnv,
+        shell: process.platform === 'win32',
       });
+
+      // Clean up isolated config dir after process exits
+      if (cleanupConfig) {
+        child.on('exit', () => cleanupConfig());
+      }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       finish({ text: '', sessionId: '', error: `Failed to spawn claude: ${msg}` });

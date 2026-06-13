@@ -2,7 +2,7 @@ import { createInterface } from 'node:readline';
 import process from 'node:process';
 import { spawnSync } from 'node:child_process';
 import { join, basename } from 'node:path';
-import { unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
+import { unlinkSync, writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 
 import { WeChatApi } from './wechat/api.js';
@@ -18,6 +18,11 @@ import { loadConfig, saveConfig } from './config.js';
 import { logger } from './logger.js';
 import { DATA_DIR } from './constants.js';
 import { MessageType, type WeixinMessage } from './wechat/types.js';
+import { containsConfirmationCode, scanForDangerousPatterns } from './security/scanner.js';
+import { createPending, tryConfirm, hasPending, clearPending } from './security/pending.js';
+import { isPinSet, isUnlocked, verifyPin, getCooldownRemaining } from './security/pin.js';
+import { supportsMultimodal, getUnsupportedMessage } from './claude/model-capabilities.js';
+import { detectClaudeModel } from './claude/model-detector.js';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -33,6 +38,41 @@ const AUTO_PUSH_EXTENSIONS = new Set([
   '.csv', '.xlsx', '.xls',
   '.mp3', '.wav', '.m4a', '.mp4', '.mov',
 ]);
+
+/**
+ * System prompt appended when running via WeChat.
+ * Instructs Claude to request confirmation for dangerous operations
+ * instead of executing them directly.
+ */
+const WECHAT_SECURITY_PROMPT = `
+[安全上下文 — 此请求来自微信远程调用]
+你是通过微信被远程调用的 Claude Code。由于你是远程操作，以下规则必须遵守：
+
+1. 如果用户请求涉及以下任何危险操作，你必须先请求确认，不要直接执行：
+   - 删除文件或目录（rm, rmdir, unlink, shred 等）
+   - 修改文件权限（chmod, chown 特别是 777, root 等）
+   - 系统操作（sudo, su, shutdown, reboot, kill 等）
+   - 访问或读取敏感文件（.env, .ssh/, 密钥, token, 密码等）
+   - 数据库破坏性操作（DROP TABLE, DELETE FROM, TRUNCATE 等）
+   - 磁盘操作（dd, mkfs, fdisk 等）
+
+2. 当需要确认时，按以下格式输出（不要执行任何操作）：
+   ⚠️ 危险操作确认
+   操作: [具体描述你要执行的命令]
+   确认码: [生成一个4位大写字母数字码，排除I/O/0/1]
+   回复此码确认执行，回复"取消"拒绝
+
+3. 用户确认后（通过后续消息告知），再执行操作。
+
+4. 以下操作不需要确认，可以直接执行：
+   - 读取文件（cat, less, head 等）
+   - 列出目录（ls, find 等）
+   - Git 操作（status, diff, log, add, commit, push 等）
+   - 代码编辑（Edit, Write 工具）
+   - 搜索（Grep, Glob）
+   - 安装依赖（npm install, pip install 等）
+   - 编译构建（npm run build, make 等）
+`.trim();
 
 /** Extract local file paths from Claude's response text. */
 function extractFilePathsFromText(text: string, cwd: string): string[] {
@@ -237,7 +277,38 @@ async function runSetup(): Promise<void> {
 // Daemon
 // ---------------------------------------------------------------------------
 
+const PID_FILE = join(DATA_DIR, 'daemon.pid');
+
+/** Check for existing instance and acquire PID lock. Returns false if already running. */
+function acquirePidLock(): boolean {
+  if (existsSync(PID_FILE)) {
+    const oldPid = parseInt(readFileSync(PID_FILE, 'utf-8').trim(), 10);
+    if (!isNaN(oldPid)) {
+      try {
+        process.kill(oldPid, 0); // signal 0: check existence only
+        console.error(`❌ 已有实例在运行 (PID: ${oldPid})，请先停止后再启动`);
+        return false;
+      } catch {
+        // Process is dead, clean up stale PID file
+      }
+    }
+    try { unlinkSync(PID_FILE); } catch {}
+  }
+  writeFileSync(PID_FILE, String(process.pid));
+  return true;
+}
+
+function releasePidLock(): void {
+  try { unlinkSync(PID_FILE); } catch {}
+}
+
 async function runDaemon(): Promise<void> {
+  // Prevent multiple instances
+  if (!acquirePidLock()) {
+    process.exit(1);
+  }
+  process.on('exit', releasePidLock);
+
   const config = loadConfig();
   const account = loadLatestAccount();
 
@@ -367,6 +438,33 @@ async function handleMessage(
     return;
   }
 
+  // -- Pending confirmation check --
+  // If this user has a pending security confirmation, check their reply
+  if (hasPending(fromUserId) && userText) {
+    const confirmResult = tryConfirm(fromUserId, userText);
+
+    if (confirmResult === null) {
+      // User cancelled
+      await sender.sendText(fromUserId, contextToken, '❌ 操作已取消');
+      return;
+    }
+
+    if (confirmResult !== undefined) {
+      // User confirmed with correct code — resume Claude session
+      const cooldownRemaining = isUnlocked() ? getCooldownRemaining() : 0;
+      const resumeMsg = `用户已确认执行操作。请继续完成之前请求的任务。`;
+      await sendToClaude(
+        resumeMsg, undefined, undefined, fromUserId, contextToken,
+        account, session, sessionStore, sender, config, activeControllers,
+        confirmResult.sdkSessionId, // override resume session
+      );
+      return;
+    }
+
+    // Wrong code or other text — clear pending and process normally
+    clearPending(fromUserId);
+  }
+
   // -- Command routing --
 
   if (userText.startsWith('/')) {
@@ -438,6 +536,7 @@ async function sendToClaude(
   sender: ReturnType<typeof createSender>,
   config: ReturnType<typeof loadConfig>,
   activeControllers: Map<string, AbortController>,
+  overrideResumeSessionId?: string,
 ): Promise<void> {
   // Set state to processing
   session.state = 'processing';
@@ -457,29 +556,40 @@ async function sendToClaude(
   const stopTyping = sender.startTyping(fromUserId, contextToken);
 
   try {
-    // Download image if present
+    // Download image if present — only if model supports multimodal
     let images: QueryOptions['images'];
+    let imageSkipped = false;
     if (imageItem) {
-      const base64DataUri = await downloadImage(imageItem);
-      if (base64DataUri) {
-        const matches = base64DataUri.match(/^data:([^;]+);base64,(.+)$/);
-        if (matches) {
-          images = [
-            {
-              type: 'image',
-              source: {
-                type: 'base64',
-                media_type: matches[1],
-                data: matches[2],
+      const cwd = (session.workingDirectory || config.workingDirectory).replace(/^~/, homedir());
+      const effectiveModel = session.model || config.model || detectClaudeModel(cwd);
+      if (!supportsMultimodal(effectiveModel, config)) {
+        // Model doesn't support multimodal — skip image download
+        imageSkipped = true;
+        const skipMsg = getUnsupportedMessage(effectiveModel, 'image');
+        await sender.sendText(fromUserId, contextToken, skipMsg);
+        logger.info('Image skipped: model does not support multimodal', { model: effectiveModel });
+      } else {
+        const base64DataUri = await downloadImage(imageItem);
+        if (base64DataUri) {
+          const matches = base64DataUri.match(/^data:([^;]+);base64,(.+)$/);
+          if (matches) {
+            images = [
+              {
+                type: 'image',
+                source: {
+                  type: 'base64',
+                  media_type: matches[1],
+                  data: matches[2],
+                },
               },
-            },
-          ];
+            ];
+          }
         }
       }
     }
 
     // Download file if present
-    let prompt = userText || '请分析这张图片';
+    let prompt = userText || (imageSkipped ? '' : '请分析这张图片');
     if (fileItem) {
       const filePath = await downloadFile(fileItem);
       if (filePath) {
@@ -551,10 +661,11 @@ async function sendToClaude(
     const queryOptions: QueryOptions = {
       prompt,
       cwd: (session.workingDirectory || config.workingDirectory).replace(/^~/, homedir()),
-      resume: session.sdkSessionId,
+      resume: overrideResumeSessionId || session.sdkSessionId,
       model: session.model,
       systemPrompt: [
         '你正在通过微信与用户对话，不是在终端里。不要让用户去终端操作。如果用户需要文件，直接输出文件地址就行，会自动识别解析推送文件到用户的微信中。',
+        WECHAT_SECURITY_PROMPT,
         config.systemPrompt,
       ].filter(Boolean).join('\n'),
       abortController,
@@ -594,6 +705,25 @@ async function sendToClaude(
     clearInterval(flushTimer);
     await flushText();
 
+    // -- Security: detect confirmation code in Claude's response --
+    let pendingCreated = false;
+    if (result.text && !overrideResumeSessionId) {
+      const code = containsConfirmationCode(result.text);
+      if (code) {
+        // Claude requested a confirmation — store pending operation
+        createPending({
+          userPrompt: userText,
+          sdkSessionId: result.sessionId || session.sdkSessionId,
+          cwd: queryOptions.cwd,
+          model: session.model,
+          fromUserId,
+          contextToken,
+        });
+        pendingCreated = true;
+        logger.info('Confirmation code detected, pending created', { code, userId: fromUserId });
+      }
+    }
+
     // Send result back to WeChat
     if (result.text) {
       if (result.error) {
@@ -619,8 +749,20 @@ async function sendToClaude(
     session.state = 'idle';
     sessionStore.save(account.accountId, session);
 
+    // -- Post-execution audit: scan output for dangerous patterns (log only) --
+    if (result.text && !pendingCreated) {
+      const scan = scanForDangerousPatterns(result.text);
+      if (scan.dangerous) {
+        logger.warn('Post-execution audit: dangerous patterns found in Claude output', {
+          level: scan.level,
+          matches: scan.matches.map(m => m.description),
+        });
+      }
+    }
+
     // Auto-push deliverable files mentioned in Claude's response
-    if (result.text) {
+    // Skip if a confirmation is pending (no actual execution happened yet)
+    if (result.text && !pendingCreated) {
       const cwd = (session.workingDirectory || config.workingDirectory).replace(/^~/, homedir());
       const detectedPaths = extractFilePathsFromText(result.text, cwd);
       const { existsSync } = await import('node:fs');

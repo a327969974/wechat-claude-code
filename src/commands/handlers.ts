@@ -1,5 +1,7 @@
 import type { CommandContext, CommandResult } from './router.js';
 import { scanAllSkills, formatSkillList, findSkill, type SkillInfo } from '../claude/skill-scanner.js';
+import { supportsMultimodal } from '../claude/model-capabilities.js';
+import { detectClaudeModel } from '../claude/model-detector.js';
 import { loadConfig, saveConfig } from '../config.js';
 import { DEFAULT_WORKING_DIR } from '../constants.js';
 import { readFileSync, existsSync, statSync } from 'node:fs';
@@ -27,12 +29,20 @@ const HELP_TEXT = `可用命令：
   /model [名称]     查看或切换 Claude 模型
   /prompt [内容]    查看或设置系统提示词（全局生效）
 
+安全：
+  /setpass <PIN>    设置安全 PIN（4-6位数字，危险操作确认时使用）
+  /delpass          删除安全 PIN
+  /unlock           手动锁定（清除30分钟冷却期）
+  /security         查看安全状态
+
 其他：
   /skills [full]    列出已安装的 skill（full 显示描述）
   /version          查看版本信息
   /<skill> [参数]   触发已安装的 skill
 
-直接输入文字即可与 Claude Code 对话`;
+直接输入文字即可与 Claude Code 对话
+
+💡 安全提示：通过微信发送危险操作（删除文件、权限修改等）时，Claude 会要求输入确认码确认执行。`;
 
 // 缓存 skill 列表，避免每次命令都扫描文件系统
 let cachedSkills: SkillInfo[] | null = null;
@@ -81,14 +91,19 @@ export function handleModel(ctx: CommandContext, args: string): CommandResult {
 
 export function handleStatus(ctx: CommandContext): CommandResult {
   const s = ctx.session;
+  const config = loadConfig();
+  const detectedModel = detectClaudeModel(s.workingDirectory);
+  const effectiveModel = s.model || config.model || detectedModel;
   const lines = [
     '📊 会话状态',
     '',
     `工作目录: ${s.workingDirectory}`,
-    `模型: ${s.model ?? '默认'}`,
+    `模型: ${s.model ?? config.model ?? detectedModel ?? '未知'}`,
+    effectiveModel ? `实际模型: ${effectiveModel}` : '',
+    `多模态支持: ${supportsMultimodal(effectiveModel, config) ? '✅ 是' : '❌ 否'}`,
     `会话ID: ${s.sdkSessionId ?? '无'}`,
     `状态: ${s.state}`,
-  ];
+  ].filter(Boolean);
   return { reply: lines.join('\n'), handled: true };
 }
 
